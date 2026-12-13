@@ -497,12 +497,20 @@ def endpoints(db, user, method, path, body):
         return {'id':key}
     raise Problem(404,'Страница не найдена.')
 
-def make_server(path, port=8000):
+def make_server(path, port=8000, *, host='127.0.0.1', demo_key=None, public_origin=None):
+    if host not in ('127.0.0.1','localhost','::1') and (not demo_key or not public_origin):
+        raise ValueError('Hosted demo requires private access and an HTTPS origin.')
+    auth = None
+    if demo_key:
+        import base64
+        auth = b'Basic ' + base64.b64encode(('demo:'+demo_key).encode('ascii'))
+    secure = '; Secure' if public_origin else ''
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
-        def send(self, code, payload, kind='application/json; charset=utf-8', cookie=None):
+        def send(self, code, payload, kind='application/json; charset=utf-8', cookie=None, challenge=False):
             data = json.dumps(payload,ensure_ascii=False).encode() if kind.startswith('application/json') else payload
             self.send_response(code)
             self.send_header('Content-Type', kind)
@@ -510,15 +518,23 @@ def make_server(path, port=8000):
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
+            if auth:
+                self.send_header('X-Robots-Tag','noindex, nofollow')
+            if challenge:
+                self.send_header('WWW-Authenticate','Basic realm="Montazh Plan Demo"')
             self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
             if cookie:
-                self.send_header('Set-Cookie',cookie)
+                self.send_header('Set-Cookie',cookie+secure)
             self.end_headers()
             self.wfile.write(data)
 
         def handle_request(self, method):
             url = urlsplit(self.path).path
             try:
+                if auth and method=='GET' and url=='/healthz':
+                    return self.send(200,{'ok':True})
+                if auth and not hmac.compare_digest(self.headers.get('Authorization','').encode('latin-1'),auth):
+                    return self.send(401,b'Demo access required. Enter the demo credentials.', 'text/plain; charset=utf-8',challenge=True)
                 resources = {'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
                 if method=='GET' and url in resources:
                     types = {'/':'text/html','/app.js':'application/javascript','/style.css':'text/css'}
@@ -528,7 +544,7 @@ def make_server(path, port=8000):
                 body = {}
                 if method=='POST':
                     origin = self.headers.get('Origin')
-                    if origin and urlsplit(origin).netloc != self.headers.get('Host'):
+                    if origin and (origin != public_origin if public_origin else urlsplit(origin).netloc != self.headers.get('Host')):
                         raise Problem(403,'Этот запрос недоступен.')
                     if self.headers.get_content_type() != 'application/json':
                         raise Problem(415,'Ожидается JSON.')
@@ -576,7 +592,7 @@ def make_server(path, port=8000):
 
         def do_GET(self): self.handle_request('GET')
         def do_POST(self): self.handle_request('POST')
-    return ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    return ThreadingHTTPServer((host, port), Handler)
 
 if __name__ == '__main__':
     import argparse

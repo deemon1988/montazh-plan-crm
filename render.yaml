@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: montazh-plan-demo
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: main
+    autoDeployTrigger: 'off'
+    buildCommand: python -m compileall -q app.py render_demo.py
+    startCommand: python render_demo.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: MONTAZH_DEMO_ACCESS_KEY
+        generateValue: true
