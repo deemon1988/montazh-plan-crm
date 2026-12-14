@@ -10,7 +10,7 @@ def main():
     key=os.environ.get('MONTAZH_DEMO_ACCESS_KEY','')
     origin=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/')
     parsed=urlsplit(origin)
-    if not key.isascii() or len(key)<32 or any(not 33<=ord(c)<=126 for c in key):
+    if not key.isascii() or not 32<=len(key)<=256 or any(not 33<=ord(c)<=126 for c in key):
         raise SystemExit('Configure the generated demo access key before starting.')
     if parsed.scheme!='https' or not parsed.hostname or parsed.path or parsed.username or parsed.query or parsed.fragment:
         raise SystemExit('An external HTTPS URL is required for the hosted demo.')

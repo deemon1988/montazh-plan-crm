@@ -1,4 +1,5 @@
 'use strict';
+const hostedDemo=document.documentElement.dataset.hostedDemo==='true';
 const app=document.querySelector('#app'), dialog=document.querySelector('#dialog');
 const dbody=document.querySelector('#dialog-body'), toast=document.querySelector('#toast');
 const statusNames={planned:'Запланирован',in_progress:'В работе',accepted:'Принят',done:'Завершён',cancelled:'Отменён'};
@@ -72,7 +73,11 @@ async function api(path,body){
 }
 async function refresh(){state=await api('state');if(!admin())view='calendar';render();}
 function login(error=''){
-  state=null;app.innerHTML=`<main id="main" class="login-layout"><section class="login-art"><span class="brand"><i>${svg('activity')}</i> Монтаж.План</span><div><span class="eyebrow">CRM ВЫЕЗДНЫХ РАБОТ</span><h1>От заявки<br>до монтажа</h1><p>Клиенты, замеры, монтажи и обслуживание в одном рабочем пространстве.</p></div><div class="art-cards"><span>${svg('clipboard-list')} Заявка</span><span>${svg('ruler')} Замер</span><span>${svg('hammer')} Монтаж</span></div></section><section class="login-side">${badge('Демонстрационная версия','neutral','shield-check')}<h2>Вход в систему</h2><form id="loginForm">${input('Логин','login','',40)}${input('Пароль','password','',100,true,'password')}<p class="error" role="alert" ${error?'':'hidden'}>${X(error)}</p><button class="primary" type="submit">${svg('log-in')}<span>Войти</span></button></form><hr><h3>Войти в демо</h3><div class="inline">${btn('Диспетчер','demo','dispatcher')}${btn('Инженер','demo','engineer')}${btn('Бригадир','demo','crew')}</div><p class="muted small">Данные клиентов вымышлены.</p></section></main>`;
+  const credentials=hostedDemo
+    ?select('Демо-роль','login',demoRoleList.map(([id,label])=>option(id,label)).join(''))+input('Пароль демо','password','',256,true,'password')
+    :input('Логин','login','',40)+input('Пароль','password','',100,true,'password');
+  const roleButtons=hostedDemo?'':('<hr><h3>Войти в демо</h3><div class="inline">'+btn('Диспетчер','demo','dispatcher')+btn('Инженер','demo','engineer')+btn('Бригадир','demo','crew')+'</div>');
+  state=null;app.innerHTML=`<main id="main" class="login-layout"><section class="login-art"><span class="brand"><i>${svg('activity')}</i> Монтаж.План</span><div><span class="eyebrow">CRM ВЫЕЗДНЫХ РАБОТ</span><h1>От заявки<br>до монтажа</h1><p>Клиенты, замеры, монтажи и обслуживание в одном рабочем пространстве.</p></div><div class="art-cards"><span>${svg('clipboard-list')} Заявка</span><span>${svg('ruler')} Замер</span><span>${svg('hammer')} Монтаж</span></div></section><section class="login-side">${badge('Демонстрационная версия','neutral','shield-check')}<h2>Вход в систему</h2><form id="loginForm">${credentials}<p class="error" role="alert" ${error?'':'hidden'}>${X(error)}</p><button class="primary" type="submit">${svg('log-in')}<span>Войти</span></button></form>${roleButtons}<p class="muted small">Данные клиентов вымышлены.</p></section></main>`;
   app.querySelector('form').addEventListener('submit',async e=>{e.preventDefault();await signIn(Object.fromEntries(new FormData(e.target)),e.target);});
 }
 async function signIn(data,form){
@@ -94,13 +99,16 @@ function demoRoles(){
   open('Сменить демо-роль','<p>Выберите учётную запись. У каждой роли свой доступ к заявкам и выездам.</p><div class="stack">'+
     demoRoleList.map(([login,label])=>btn(X(label),'switch-demo',login)).join('')+'</div>');
 }
-async function switchDemo(login){
-  if(switchingDemo||!demoRoleList.some(([name])=>name===login))return;
+async function switchDemo(account){
+  if(switchingDemo||!demoRoleList.some(([name])=>name===account))return;
   switchingDemo=true;
   const buttons=[...dbody.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);
   try{
-    try{await api('logout',{});}catch(err){if(err.status!==401)throw err;}
-    await api('login',{login,password:'demo1234'});
+    if(hostedDemo)await api('demo-role',{login:account});
+    else{
+      try{await api('logout',{});}catch(err){if(err.status!==401)throw err;}
+      await api('login',{login:account,password:'demo1234'});
+    }
     if(dialog.open)dialog.close();
     if(location.hash)history.replaceState(null,'',location.pathname+location.search);
     view='leads';week=monday(new Date());worker=kindFilter=statusFilter=query='';
@@ -364,7 +372,7 @@ const actions={
  'cancel-lead-visit':id=>cancelLeadForm(id,true),
  'cancel-lead-dispatch':id=>cancelLeadForm(id,false),
  view:id=>{view=id;query='';render();},'reset-search':()=>{query='';boardStage='';render();},
- demo:id=>{const f=app.querySelector('#loginForm');f.elements.login.value=id;f.elements.password.value='demo1234';return signIn({login:id,password:'demo1234'},f);},
+ demo:id=>{if(hostedDemo)return;const f=app.querySelector('#loginForm');f.elements.login.value=id;f.elements.password.value='demo1234';return signIn({login:id,password:'demo1234'},f);},
  logout:async()=>{await api('logout',{});login();},today:()=>{week=monday(new Date());render();},week:id=>{week=plus(week,7*Number(id));render();},
  'new-client':newClient,'new-site':newSite,'new-lead':newLead,'new-visit':()=>visitForm(),
  'new-service':site=>visitForm({site,kind:'service'}),

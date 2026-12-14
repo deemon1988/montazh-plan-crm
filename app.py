@@ -500,17 +500,20 @@ def endpoints(db, user, method, path, body):
 def make_server(path, port=8000, *, host='127.0.0.1', demo_key=None, public_origin=None):
     if host not in ('127.0.0.1','localhost','::1') and (not demo_key or not public_origin):
         raise ValueError('Hosted demo requires private access and an HTTPS origin.')
-    auth = None
-    if demo_key:
-        import base64
-        auth = b'Basic ' + base64.b64encode(('demo:'+demo_key).encode('ascii'))
+    if demo_key is not None and (not public_origin or not demo_key.isascii()
+                                 or not 32 <= len(demo_key) <= 256
+                                 or any(not 33 <= ord(c) <= 126 for c in demo_key)):
+        raise ValueError('Hosted demo requires a strong access key and an HTTPS origin.')
+    hosted = demo_key is not None
+    access_digest = hashlib.sha256(demo_key.encode()).digest() if hosted else None
+    cookie_name = '__Host-mp_demo_session' if hosted else 'crm_session'
     secure = '; Secure' if public_origin else ''
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
-        def send(self, code, payload, kind='application/json; charset=utf-8', cookie=None, challenge=False):
+        def send(self, code, payload, kind='application/json; charset=utf-8', cookie=None):
             data = json.dumps(payload,ensure_ascii=False).encode() if kind.startswith('application/json') else payload
             self.send_response(code)
             self.send_header('Content-Type', kind)
@@ -518,33 +521,42 @@ def make_server(path, port=8000, *, host='127.0.0.1', demo_key=None, public_orig
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
-            if auth:
+            if hosted:
                 self.send_header('X-Robots-Tag','noindex, nofollow')
-            if challenge:
-                self.send_header('WWW-Authenticate','Basic realm="Montazh Plan Demo"')
             self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
             if cookie:
                 self.send_header('Set-Cookie',cookie+secure)
             self.end_headers()
             self.wfile.write(data)
 
+        def start_session(self, db, account_id, now, old_token=None):
+            if old_token:
+                db.execute('DELETE FROM sessions WHERE token=?',(tokenhash(old_token),))
+            token = secrets.token_urlsafe(32)
+            db.execute('DELETE FROM sessions WHERE expires<=?',(now,))
+            db.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(token),account_id,now+28800))
+            db.commit()
+            return self.send(200,{'ok':True},cookie=f'{cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
+
         def handle_request(self, method):
             url = urlsplit(self.path).path
             try:
-                if auth and method=='GET' and url=='/healthz':
+                if hosted and method=='GET' and url=='/healthz':
                     return self.send(200,{'ok':True})
-                if auth and not hmac.compare_digest(self.headers.get('Authorization','').encode('latin-1'),auth):
-                    return self.send(401,b'Demo access required. Enter the demo credentials.', 'text/plain; charset=utf-8',challenge=True)
                 resources = {'/':'index.html','/app.js':'app.js','/style.css':'style.css'}
                 if method=='GET' and url in resources:
                     types = {'/':'text/html','/app.js':'application/javascript','/style.css':'text/css'}
-                    return self.send(200,(ROOT/'static'/resources[url]).read_bytes(),types[url]+'; charset=utf-8')
+                    data = (ROOT/'static'/resources[url]).read_bytes()
+                    if hosted and url=='/':
+                        data = data.replace(b'<html lang="ru">',b'<html lang="ru" data-hosted-demo="true">',1)
+                    return self.send(200,data,types[url]+'; charset=utf-8')
                 if not url.startswith('/api/'):
                     raise Problem(404,'Страница не найдена.')
                 body = {}
                 if method=='POST':
                     origin = self.headers.get('Origin')
-                    if origin and (origin != public_origin if public_origin else urlsplit(origin).netloc != self.headers.get('Host')):
+                    if (public_origin and origin != public_origin) or (
+                            not public_origin and origin and urlsplit(origin).netloc != self.headers.get('Host')):
                         raise Problem(403,'Этот запрос недоступен.')
                     if self.headers.get_content_type() != 'application/json':
                         raise Problem(415,'Ожидается JSON.')
@@ -556,29 +568,35 @@ def make_server(path, port=8000, *, host='127.0.0.1', demo_key=None, public_orig
                         invalid('Некорректный запрос.')
                 with connection(path, method=='POST') as db:
                     now = int(time.time())
+                    cookies = SimpleCookie(self.headers.get('Cookie',''))
+                    token = cookies.get(cookie_name)
                     if url=='/api/login' and method=='POST':
                         login = textval(body,'login','Логин',40)
-                        pw = textval(body,'password','Пароль',100)
+                        pw = textval(body,'password','Пароль',256 if hosted else 100)
+                        if hosted and not hmac.compare_digest(hashlib.sha256(pw.encode()).digest(),access_digest):
+                            raise Problem(401,'Неверный пароль демо.')
                         account = db.execute('SELECT * FROM users WHERE login=?',(login,)).fetchone()
-                        if not account or not hmac.compare_digest(account['pw'],password(pw,account['salt'])):
+                        if not account or (not hosted and not hmac.compare_digest(account['pw'],password(pw,account['salt']))):
                             raise Problem(401,'Неверный логин или пароль.')
-                        token = secrets.token_urlsafe(32)
-                        db.execute('DELETE FROM sessions WHERE expires<=?',(now,))
-                        db.execute('INSERT INTO sessions VALUES(?,?,?)',(tokenhash(token),account['id'],now+28800))
-                        db.commit()
-                        return self.send(200,{'ok':True},cookie=f'crm_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
-                    cookies = SimpleCookie(self.headers.get('Cookie',''))
-                    token = cookies.get('crm_session')
+                        return self.start_session(db,account['id'],now,token.value if token else None)
                     if not token:
                         raise Problem(401,'Войдите в систему.')
                     user = db.execute('SELECT u.id,u.name,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?',
                                       (tokenhash(token.value),now)).fetchone()
                     if not user:
                         raise Problem(401,'Сессия истекла. Войдите снова.')
+                    if hosted and url=='/api/demo-role' and method=='POST':
+                        target = textval(body,'login','Логин',40)
+                        if target not in {account[0] for account in ACCOUNTS}:
+                            invalid('Выберите демо-роль.')
+                        account = db.execute('SELECT id FROM users WHERE login=?',(target,)).fetchone()
+                        if not account:
+                            raise Problem(404,'Демо-роль недоступна.')
+                        return self.start_session(db,account['id'],now,token.value)
                     if url=='/api/logout' and method=='POST':
                         db.execute('DELETE FROM sessions WHERE token=?',(tokenhash(token.value),))
                         db.commit()
-                        return self.send(200,{'ok':True},cookie='crm_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+                        return self.send(200,{'ok':True},cookie=f'{cookie_name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
                     result = endpoints(db,dict(user),method,url,body)
                     if method=='POST':
                         db.commit()
